@@ -7,11 +7,19 @@
 (define-constant err-loan-not-found (err u105))
 (define-constant err-loan-not-active (err u106))
 (define-constant err-invalid-duration (err u107))
+(define-constant err-insurance-exists (err u108))
+(define-constant err-insurance-not-found (err u109))
+(define-constant err-claim-not-valid (err u110))
+(define-constant err-insufficient-pool (err u111))
+(define-constant err-premium-overdue (err u112))
 
 (define-data-var min-credit-score uint u300)
 (define-data-var max-loan-amount uint u10000000000)
 (define-data-var base-interest-rate uint u500)
 (define-data-var loan-counter uint u0)
+(define-data-var insurance-pool uint u0)
+(define-data-var insurance-counter uint u0)
+(define-data-var base-premium-rate uint u200)
 
 (define-map credit-profiles
   { user: principal }
@@ -58,6 +66,32 @@
   }
 )
 
+(define-map insurance-policies
+  { policy-id: uint }
+  {
+    holder: principal,
+    loan-id: uint,
+    coverage-amount: uint,
+    premium-rate: uint,
+    start-block: uint,
+    duration: uint,
+    active: bool,
+    last-premium-paid: uint
+  }
+)
+
+(define-map insurance-claims
+  { claim-id: uint }
+  {
+    policy-id: uint,
+    claimant: principal,
+    amount: uint,
+    filed-at: uint,
+    approved: bool,
+    paid: bool
+  }
+)
+
 (define-read-only (get-credit-profile (user principal))
   (default-to
     {
@@ -80,6 +114,36 @@
 
 (define-read-only (get-loan (loan-id uint))
   (map-get? loans { loan-id: loan-id })
+)
+
+(define-read-only (get-insurance-policy (policy-id uint))
+  (map-get? insurance-policies { policy-id: policy-id })
+)
+
+(define-read-only (get-insurance-claim (claim-id uint))
+  (map-get? insurance-claims { claim-id: claim-id })
+)
+
+(define-read-only (get-insurance-pool-balance)
+  (var-get insurance-pool)
+)
+
+(define-read-only (calculate-premium-rate (user principal))
+  (let (
+    (score (calculate-credit-score user))
+    (base-rate (var-get base-premium-rate))
+  )
+    (if (>= score u800)
+      (/ base-rate u2)
+      (if (>= score u600)
+        (- base-rate u50)
+        (if (>= score u400)
+          base-rate
+          (+ base-rate u100)
+        )
+      )
+    )
+  )
 )
 
 (define-read-only (calculate-credit-score (user principal))
@@ -347,6 +411,187 @@
   (begin
     (asserts! (is-eq tx-sender contract-owner) err-owner-only)
     (var-set base-interest-rate new-rate)
+    (ok true)
+  )
+)
+
+(define-public (purchase-insurance (loan-id uint) (coverage-amount uint) (duration uint))
+  (let (
+    (loan-info (unwrap! (get-loan loan-id) err-loan-not-found))
+    (premium-rate (calculate-premium-rate tx-sender))
+    (policy-id (+ (var-get insurance-counter) u1))
+    (monthly-premium (/ (* coverage-amount premium-rate) u10000))
+  )
+    (asserts! (is-eq (get borrower loan-info) tx-sender) err-unauthorized)
+    (asserts! (not (get repaid loan-info)) err-loan-not-active)
+    (asserts! (<= coverage-amount (get amount loan-info)) err-invalid-amount)
+    (asserts! (and (>= duration u144) (<= duration u26280)) err-invalid-duration)
+    
+    (try! (stx-transfer? monthly-premium tx-sender (as-contract tx-sender)))
+    
+    (map-set insurance-policies
+      { policy-id: policy-id }
+      {
+        holder: tx-sender,
+        loan-id: loan-id,
+        coverage-amount: coverage-amount,
+        premium-rate: premium-rate,
+        start-block: stacks-block-height,
+        duration: duration,
+        active: true,
+        last-premium-paid: stacks-block-height
+      }
+    )
+    
+    (var-set insurance-counter policy-id)
+    (var-set insurance-pool (+ (var-get insurance-pool) monthly-premium))
+    
+    (ok policy-id)
+  )
+)
+
+(define-public (pay-premium (policy-id uint))
+  (let (
+    (policy-info (unwrap! (get-insurance-policy policy-id) err-insurance-not-found))
+    (monthly-premium (/ (* (get coverage-amount policy-info) (get premium-rate policy-info)) u10000))
+  )
+    (asserts! (is-eq (get holder policy-info) tx-sender) err-unauthorized)
+    (asserts! (get active policy-info) err-insurance-not-found)
+    
+    (try! (stx-transfer? monthly-premium tx-sender (as-contract tx-sender)))
+    
+    (map-set insurance-policies
+      { policy-id: policy-id }
+      (merge policy-info {
+        last-premium-paid: stacks-block-height
+      })
+    )
+    
+    (var-set insurance-pool (+ (var-get insurance-pool) monthly-premium))
+    (ok true)
+  )
+)
+
+(define-public (contribute-to-pool (amount uint))
+  (begin
+    (asserts! (> amount u0) err-invalid-amount)
+    
+    (try! (stx-transfer? amount tx-sender (as-contract tx-sender)))
+    
+    (var-set insurance-pool (+ (var-get insurance-pool) amount))
+    
+    (let (
+      (current-profile (get-credit-profile tx-sender))
+      (bonus-points (/ amount u1000000))
+    )
+      (map-set credit-profiles
+        { user: tx-sender }
+        (merge current-profile {
+          reputation-points: (+ (get reputation-points current-profile) bonus-points),
+          last-updated: stacks-block-height
+        })
+      )
+    )
+    (ok true)
+  )
+)
+
+(define-public (file-insurance-claim (policy-id uint))
+  (let (
+    (policy-info (unwrap! (get-insurance-policy policy-id) err-insurance-not-found))
+    (loan-info (unwrap! (get-loan (get loan-id policy-info)) err-loan-not-found))
+    (loan-deadline (+ (get start-block loan-info) (get duration loan-info)))
+    (claim-id (+ (var-get insurance-counter) u1))
+  )
+    (asserts! (is-eq (get holder policy-info) tx-sender) err-unauthorized)
+    (asserts! (get active policy-info) err-insurance-not-found)
+    (asserts! (not (get repaid loan-info)) err-loan-not-active)
+    (asserts! (> stacks-block-height loan-deadline) err-claim-not-valid)
+    
+    (let (
+      (premium-due-blocks u1440)
+      (last-premium-block (get last-premium-paid policy-info))
+    )
+      (asserts! (<= (- stacks-block-height last-premium-block) premium-due-blocks) err-premium-overdue)
+    )
+    
+    (map-set insurance-claims
+      { claim-id: claim-id }
+      {
+        policy-id: policy-id,
+        claimant: tx-sender,
+        amount: (get coverage-amount policy-info),
+        filed-at: stacks-block-height,
+        approved: false,
+        paid: false
+      }
+    )
+    
+    (var-set insurance-counter claim-id)
+    (ok claim-id)
+  )
+)
+
+(define-public (approve-claim (claim-id uint))
+  (let (
+    (claim-info (unwrap! (get-insurance-claim claim-id) err-claim-not-valid))
+  )
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (asserts! (not (get approved claim-info)) err-claim-not-valid)
+    
+    (map-set insurance-claims
+      { claim-id: claim-id }
+      (merge claim-info { approved: true })
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (process-claim-payout (claim-id uint))
+  (let (
+    (claim-info (unwrap! (get-insurance-claim claim-id) err-claim-not-valid))
+    (payout-amount (get amount claim-info))
+    (current-pool (var-get insurance-pool))
+  )
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (asserts! (get approved claim-info) err-claim-not-valid)
+    (asserts! (not (get paid claim-info)) err-claim-not-valid)
+    (asserts! (>= current-pool payout-amount) err-insufficient-pool)
+    
+    (try! (as-contract (stx-transfer? payout-amount tx-sender (get claimant claim-info))))
+    
+    (map-set insurance-claims
+      { claim-id: claim-id }
+      (merge claim-info { paid: true })
+    )
+    
+    (var-set insurance-pool (- current-pool payout-amount))
+    (ok true)
+  )
+)
+
+(define-read-only (check-policy-status (policy-id uint))
+  (let (
+    (policy-info (unwrap! (get-insurance-policy policy-id) (ok { status: "not-found", active: false, premium-current: false })))
+    (premium-due-blocks u1440)
+    (last-premium-block (get last-premium-paid policy-info))
+    (premium-current (<= (- stacks-block-height last-premium-block) premium-due-blocks))
+    (policy-end-block (+ (get start-block policy-info) (get duration policy-info)))
+    (policy-expired (> stacks-block-height policy-end-block))
+  )
+    (ok {
+      status: (if policy-expired "expired" (if premium-current "active" "premium-overdue")),
+      active: (and (get active policy-info) (not policy-expired) premium-current),
+      premium-current: premium-current
+    })
+  )
+)
+
+(define-public (set-base-premium-rate (new-rate uint))
+  (begin
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (var-set base-premium-rate new-rate)
     (ok true)
   )
 )
