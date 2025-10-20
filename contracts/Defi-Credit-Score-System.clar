@@ -595,3 +595,78 @@
     (ok true)
   )
 )
+
+(define-constant err-not-token-owner (err u201))
+(define-constant err-invalid-recipient (err u202))
+
+(define-data-var badge-counter uint u0)
+
+(define-map badge-owners
+  { token-id: uint }
+  { owner: principal }
+)
+
+(define-map badge-uris
+  { token-id: uint }
+  { uri: (string-ascii 64) }
+)
+
+(define-constant badge-uri-gold "credit-badge:gold")
+(define-constant badge-uri-silver "credit-badge:silver")
+(define-constant badge-uri-bronze "credit-badge:bronze")
+(define-constant badge-uri-basic "credit-badge:basic")
+
+(define-read-only (get-badge-uri-by-score (score uint))
+  (if (>= score u800)
+    badge-uri-gold
+    (if (>= score u600)
+      badge-uri-silver
+      (if (>= score u400)
+        badge-uri-bronze
+        badge-uri-basic
+      )
+    )
+  )
+)
+
+(define-read-only (get-last-token-id)
+  (var-get badge-counter)
+)
+
+(define-read-only (get-owner (token-id uint))
+  (match (map-get? badge-owners { token-id: token-id })
+    owner-data (some (get owner owner-data))
+    none
+  )
+)
+
+(define-read-only (get-token-uri (token-id uint))
+  (match (map-get? badge-uris { token-id: token-id })
+    uri-data (some (get uri uri-data))
+    none
+  )
+)
+
+(define-public (transfer (token-id uint) (sender principal) (recipient principal))
+  (let (
+    (current-owner (unwrap! (get-owner token-id) err-not-token-owner))
+  )
+    (asserts! (is-eq sender current-owner) err-not-token-owner)
+    (asserts! (not (is-eq sender recipient)) err-invalid-recipient)
+    (map-set badge-owners { token-id: token-id } { owner: recipient })
+    (ok true)
+  )
+)
+
+(define-public (mint-credit-badge)
+  (let (
+    (new-id (+ (var-get badge-counter) u1))
+    (score (calculate-credit-score tx-sender))
+    (uri (get-badge-uri-by-score score))
+  )
+    (map-set badge-owners { token-id: new-id } { owner: tx-sender })
+    (map-set badge-uris { token-id: new-id } { uri: uri })
+    (var-set badge-counter new-id)
+    (ok new-id)
+  )
+)
